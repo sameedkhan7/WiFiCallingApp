@@ -54,11 +54,15 @@ public class CallSignaling {
     public static final int AUDIO_PORT = 50622;
 
     private static final String[] TCP_BROKERS = {
-        "tcp://broker.emqx.io:1883"
+        "tcp://broker.emqx.io:1883",
+        "tcp://broker.hivemq.com:1883",
+        "tcp://test.mosquitto.org:1883"
     };
 
     private static final String[] SSL_BROKERS = {
-        "ssl://broker.emqx.io:8883"
+        "ssl://broker.emqx.io:8883",
+        "ssl://broker.hivemq.com:8883",
+        "ssl://test.mosquitto.org:8883"
     };
 
     private static final String TOPIC_PREFIX = "wificall_sk_v6/call/";
@@ -199,11 +203,11 @@ public class CallSignaling {
     public static PeerStatus getPeerStatus(String ext) {
         if (ext == null) return null;
         PeerStatus ps = peerStatuses.get(ext);
-        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 120000)) return ps;
+        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 45000)) return ps;
         String alias = resolveExtAlias(ext);
         if (alias != null) {
             PeerStatus psAlias = peerStatuses.get(alias);
-            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 120000)) return psAlias;
+            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 45000)) return psAlias;
         }
         return null;
     }
@@ -211,13 +215,13 @@ public class CallSignaling {
     public static boolean isPeerOnline(String ext) {
         if (ext == null) return false;
         PeerStatus ps = peerStatuses.get(ext);
-        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 120000)) {
+        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 45000)) {
             return true;
         }
         String alias = resolveExtAlias(ext);
         if (alias != null) {
             PeerStatus psAlias = peerStatuses.get(alias);
-            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 120000)) {
+            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 45000)) {
                 return true;
             }
         }
@@ -271,7 +275,7 @@ public class CallSignaling {
             } catch (Exception ignored) {}
 
             try {
-                Thread.sleep(120000); // 2 minutes
+                Thread.sleep(30000); // 30s STUN refresh for active NAT mapping
             } catch (InterruptedException ie) {
                 break;
             }
@@ -344,7 +348,7 @@ public class CallSignaling {
             sslOptions.setAutomaticReconnect(true);
             sslOptions.setCleanSession(true);
             sslOptions.setConnectionTimeout(6);
-            sslOptions.setKeepAliveInterval(60);
+            sslOptions.setKeepAliveInterval(15);
 
             try {
                 JSONObject willObj = new JSONObject();
@@ -376,8 +380,8 @@ public class CallSignaling {
             options.setServerURIs(TCP_BROKERS);
             options.setAutomaticReconnect(true);
             options.setCleanSession(true);
-            options.setConnectionTimeout(5);
-            options.setKeepAliveInterval(60);
+            options.setConnectionTimeout(6);
+            options.setKeepAliveInterval(15);
 
             try {
                 JSONObject willObj = new JSONObject();
@@ -575,6 +579,9 @@ public class CallSignaling {
                 }
 
                 Log.i(TAG, "MQTT Signaling received: [" + command + "] from " + senderName + " (Ext: " + senderExt + ")");
+                if ("INVITE".equals(command)) {
+                    sendCommand(senderExt, senderIp, "RING_ACK");
+                }
                 dispatchSignalingCommand(command, senderName, senderIp, senderExt);
             } else if (topic.equals("wificall_sk_v6/update_broadcast")) {
                 try {
@@ -718,6 +725,9 @@ public class CallSignaling {
             }
 
             Log.i(TAG, "TCP Signaling received: [" + command + "] from " + senderName + " (" + senderIp + ")");
+            if ("INVITE".equals(command)) {
+                sendCommand(senderExt, senderIp, "RING_ACK");
+            }
             dispatchSignalingCommand(command, senderName, senderIp, senderExt);
 
             socket.close();
@@ -733,6 +743,7 @@ public class CallSignaling {
                     case "INVITE":
                         l.onIncomingCall(senderName, senderIp, senderExt);
                         break;
+                    case "RING_ACK":
                     case "RINGING":
                         l.onCallRinging(senderIp);
                         break;

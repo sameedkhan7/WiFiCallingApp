@@ -1,6 +1,6 @@
 {
-  "versionCode": 32,
-  "versionName": "1.3.2",
+  "versionCode": 33,
+  "versionName": "1.3.3",
   "downloadUrl": "https://raw.githubusercontent.com/sameedkhan7/WiFiCallingApp/main/WiFiPhone.apk",
-  "changelog": "1. Instant Real-Time Presence: Contact online/offline status updates in <0.1s without delay.\n2. One-Tap Calling Reliability: Outgoing calls trigger immediately on first click using live authenticated signaling.\n3. Automatic Offline Broadcast: Instant offline notice sent on disconnect.\n4. Complete background stability and battery efficiency."
+  "changelog": "1. 4G Mobile Data & Wi-Fi Audio Fix: Multi-STUN hole punching and batched cloud audio relay bypasses CGNAT and broker throttling.\n2. Cross-Device HAL Audio Fix: Safe bypass of hardware AEC on Android 5.0 (Vivo Y51L) with digital gain boost prevents audio silence.\n3. Flapping Presence & Call Sync: Fast 15s keepalive, 45s status validity, and instant RING_ACK handshake.\n4. Screen-Lock & Android 14 Service: Foreground microphone permissions and lockscreen wakeup locks.\n5. Seamless in-app package installer fix on Android 13/14."
 }

@@ -132,12 +132,30 @@ public class CallBackgroundService extends Service implements CallSignaling.Call
         } catch (Throwable ignored) {}
     }
 
+    private PowerManager.WakeLock legacyWakeLock;
+    private WifiManager.WifiLock legacyWifiLock;
+
     private void acquireLocks() {
-        // Battery optimization:
-        // Do not hold permanent wakelock or permanent wifi-lock 24/7!
-        // Standby relies on native foreground service + lightweight MQTT TCP socket.
-        // Wakelocks are only acquired transiently on incoming call (15s) or keepalive check (3s).
-        // High-perf Wi-Fi lock is only acquired during active call stream.
+        // On Android 5.0 (Vivo Y51L), aggressively prevent Wi-Fi sleep and CPU power collapse
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.LOLLIPOP_MR1) {
+            try {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null && (legacyWakeLock == null || !legacyWakeLock.isHeld())) {
+                    legacyWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WiFiCalling:VivoStandbyWakeLock");
+                    legacyWakeLock.acquire();
+                    Log.i(TAG, "Legacy Android 5.0 Standby WakeLock acquired.");
+                }
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null && (legacyWifiLock == null || !legacyWifiLock.isHeld())) {
+                    legacyWifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "WiFiCalling:VivoStandbyWifiLock");
+                    legacyWifiLock.setReferenceCounted(false);
+                    legacyWifiLock.acquire();
+                    Log.i(TAG, "Legacy Android 5.0 Standby WifiLock acquired.");
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Error acquiring legacy locks: " + t.getMessage());
+            }
+        }
     }
 
     private void scheduleKeepAliveAlarm() {
@@ -201,9 +219,13 @@ public class CallBackgroundService extends Service implements CallSignaling.Call
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) { // Android 14+ / 15 / 16 / 17
                 try {
-                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL);
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
                 } catch (Throwable t1) {
-                    startForeground(NOTIFICATION_ID, notification);
+                    try {
+                        startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL);
+                    } catch (Throwable t2) {
+                        startForeground(NOTIFICATION_ID, notification);
+                    }
                 }
             } else {
                 startForeground(NOTIFICATION_ID, notification);
@@ -253,8 +275,18 @@ public class CallBackgroundService extends Service implements CallSignaling.Call
             signaling.sendCommand(callerExt, callerIp, "RINGING");
         }
 
-        // 2. Wake CPU safely
+        // 2. Wake CPU and Screen safely over lockscreen
         acquireTempWakeLock(25000);
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                PowerManager.WakeLock screenLock = pm.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                    "WiFiCalling:IncomingCallScreenWakeLock"
+                );
+                screenLock.acquire(15000);
+            }
+        } catch (Throwable ignored) {}
 
         // 3. Play loud ringtone immediately
         playIncomingRingtone();

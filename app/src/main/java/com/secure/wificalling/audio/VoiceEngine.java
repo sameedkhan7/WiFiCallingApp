@@ -33,12 +33,15 @@ import java.util.concurrent.TimeUnit;
  * 
  * 1. Zero-State ITU-T G.711 mu-Law Codec: Eliminates all predictor drift and distortion.
  *    Any packet loss over Wi-Fi/4G/5G recovers instantly with zero clipping.
- * 2. Multi-tier AudioRecord Hardware Fallback:
- *    VOICE_COMMUNICATION -> MIC -> DEFAULT. Guarantees 100% mic capture on Vivo Y51L (Android 5.0).
+ * 2. Multi-tier AudioRecord Hardware Fallback with Legacy HAL protection:
+ *    On Android 5.0 (Vivo Y51L), hardware AEC/NS is safely bypassed to avoid HAL silence/underrun.
+ *    On Android 14 (Samsung S24/M35, OnePlus), modern hardware AEC is active.
  * 3. Modern AudioAttributes Voice Routing:
- *    Ensures crystal-clear loudspeaker & earpiece output on Samsung S24 Ultra, M35, & OnePlus.
- * 4. Dual-Transmission Architecture: Direct UDP P2P + Real-time Cloud MQTT Relay.
- * 5. Adaptive 3-frame Jitter Buffer with Packet Loss Concealment (PLC).
+ *    Ensures crystal-clear loudspeaker & earpiece output with MODE_IN_COMMUNICATION.
+ * 4. Dual-Transmission Architecture:
+ *    - Direct P2P UDP with continuous STUN CGNAT keepalive punching (40ms low-latency).
+ *    - Cloud Relay with 2-frame batching (80ms @ 12.5 pkts/sec) to prevent broker rate-limiting.
+ * 5. Adaptive Playout Jitter Buffer with Packet Loss Concealment (PLC).
  */
 public class VoiceEngine {
 
@@ -101,11 +104,13 @@ public class VoiceEngine {
 
     private final PriorityBlockingQueue<JitterFrame> jitterBuffer = new PriorityBlockingQueue<>(32, (a, b) -> Integer.compare(a.seqNum, b.seqNum));
 
-    // Asynchronous relay audio sending queue
+    // Asynchronous relay audio sending queue (batched 2 frames = 80ms chunks for zero broker throttling)
     private final BlockingQueue<byte[]> relaySendQueue = new LinkedBlockingQueue<>(100);
+    private byte[] pendingRelayFrame = null;
     private Thread relaySendThread;
     private Thread playoutThread;
     private Thread udpReceiveThread;
+    private Thread natPunchThread;
 
     public VoiceEngine(Context context) {
         this.context = context;
@@ -120,6 +125,7 @@ public class VoiceEngine {
         try {
             AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
             if (am != null) {
+                am.setMode(AudioManager.MODE_IN_COMMUNICATION);
                 am.setSpeakerphoneOn(speakerOn);
             }
         } catch (Throwable ignored) {}
@@ -134,6 +140,7 @@ public class VoiceEngine {
         this.hasLockedTarget = false;
         this.sendSeqNum = 0;
         this.lastPlayedSeq = -1;
+        this.pendingRelayFrame = null;
 
         synchronized (playLock) {
             this.playedSeqs.clear();
@@ -186,7 +193,8 @@ public class VoiceEngine {
 
         // Start dedicated worker threads
         startRelaySendWorker();
-        new Thread(this::continuousNatHolePunch, "NatHolePunchThread").start();
+        natPunchThread = new Thread(this::continuousNatHolePunch, "NatHolePunchThread");
+        natPunchThread.start();
         new Thread(this::recordAndSend, "AudioRecordThread").start();
         udpReceiveThread = new Thread(this::udpReceiverWorker, "UdpReceiveThread");
         udpReceiveThread.start();
@@ -199,7 +207,7 @@ public class VoiceEngine {
             AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
             if (am != null) {
                 am.setMode(AudioManager.MODE_IN_COMMUNICATION);
-                am.setSpeakerphoneOn(true);
+                am.setSpeakerphoneOn(isSpeakerphone);
 
                 // Set voice call stream volume to reasonable level if muted
                 int maxVol = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL);
@@ -227,6 +235,10 @@ public class VoiceEngine {
         if (relaySendThread != null) {
             relaySendThread.interrupt();
             relaySendThread = null;
+        }
+        if (natPunchThread != null) {
+            natPunchThread.interrupt();
+            natPunchThread = null;
         }
         if (playoutThread != null) {
             playoutThread.interrupt();
@@ -274,6 +286,7 @@ public class VoiceEngine {
             playedSeqs.clear();
         }
         relaySendQueue.clear();
+        pendingRelayFrame = null;
     }
 
     private void startRelaySendWorker() {
@@ -292,6 +305,11 @@ public class VoiceEngine {
         relaySendThread.start();
     }
 
+    /**
+     * Active Carrier-Grade NAT (CGNAT) Hole Punching & Keepalive Worker.
+     * Continuously refreshes the carrier router UDP binding so cross-network 4G/5G
+     * voice packets are not dropped.
+     */
     private void continuousNatHolePunch() {
         if (sharedUdpSocket == null) return;
         try {
@@ -300,6 +318,22 @@ public class VoiceEngine {
             java.util.Arrays.fill(punchBytes, (byte) 0xAA);
 
             while (isCalling) {
+                // If remote public endpoint was updated during signaling, refresh wanTargetAddress
+                if (wanTargetAddress == null || wanTargetPort == 0) {
+                    String ep = CallSignaling.getPeerPublicEndpoint(remoteExt);
+                    if (ep != null && ep.contains(":")) {
+                        try {
+                            String[] parts = ep.split(":");
+                            wanTargetAddress = InetAddress.getByName(parts[0]);
+                            wanTargetPort = Integer.parseInt(parts[1]);
+                            if (targetAddress == null) {
+                                targetAddress = wanTargetAddress;
+                                targetPort = wanTargetPort;
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                }
+
                 if (lanTargetAddress != null) {
                     try {
                         sharedUdpSocket.send(new DatagramPacket(punchBytes, punchBytes.length, lanTargetAddress, lanTargetPort));
@@ -310,8 +344,10 @@ public class VoiceEngine {
                         sharedUdpSocket.send(new DatagramPacket(punchBytes, punchBytes.length, wanTargetAddress, wanTargetPort));
                     } catch (Exception ignored) {}
                 }
-                Thread.sleep(600);
+                Thread.sleep(400); // 400ms interval keeps CGNAT pinhole wide open
             }
+        } catch (InterruptedException ie) {
+            // normal termination
         } catch (Exception ignored) {}
     }
 
@@ -353,23 +389,32 @@ public class VoiceEngine {
             return;
         }
 
-        if (AcousticEchoCanceler.isAvailable()) {
-            try {
-                echoCanceler = AcousticEchoCanceler.create(audioRecord.getAudioSessionId());
-                if (echoCanceler != null) echoCanceler.setEnabled(true);
-            } catch (Throwable ignored) {}
-        }
-        if (NoiseSuppressor.isAvailable()) {
-            try {
-                noiseSuppressor = NoiseSuppressor.create(audioRecord.getAudioSessionId());
-                if (noiseSuppressor != null) noiseSuppressor.setEnabled(true);
-            } catch (Throwable ignored) {}
+        // Hardware AEC & NoiseSuppressor compatibility guard:
+        // Android 5.0 (Vivo Y51L API 21/22) Qualcomm HAL crashes or outputs silence if hardware AEC is bound.
+        // On modern Android (API 23+ / Samsung S24 / OnePlus), hardware AEC works beautifully.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (AcousticEchoCanceler.isAvailable()) {
+                try {
+                    echoCanceler = AcousticEchoCanceler.create(audioRecord.getAudioSessionId());
+                    if (echoCanceler != null) echoCanceler.setEnabled(true);
+                } catch (Throwable ignored) {}
+            }
+            if (NoiseSuppressor.isAvailable()) {
+                try {
+                    noiseSuppressor = NoiseSuppressor.create(audioRecord.getAudioSessionId());
+                    if (noiseSuppressor != null) noiseSuppressor.setEnabled(true);
+                } catch (Throwable ignored) {}
+            }
+        } else {
+            Log.i(TAG, "Legacy Android 5.0 (Vivo Y51L): Bypassing hardware AEC/NS to prevent HAL silence/underrun");
         }
 
         try {
             audioRecord.startRecording();
             byte[] rawPcmFrame = new byte[PCM_FRAME_SIZE];
             byte[] encodedFrame = new byte[ENCODED_FRAME_SIZE];
+
+            float digitalGain = (Build.VERSION.SDK_INT <= Build.VERSION_CODES.LOLLIPOP_MR1) ? 1.6f : 1.35f;
 
             while (isCalling) {
                 int read = 0;
@@ -383,8 +428,7 @@ public class VoiceEngine {
                     if (isMuted) {
                         java.util.Arrays.fill(rawPcmFrame, (byte) 0);
                     } else {
-                        // Boost gain slightly (1.5x) for low-output hardware microphones
-                        applyDigitalGain(rawPcmFrame, 1.4f);
+                        applyDigitalGain(rawPcmFrame, digitalGain);
                     }
 
                     // 1. Zero-State G.711 mu-law Compression (1280B linear PCM -> 640B log-PCM)
@@ -405,7 +449,7 @@ public class VoiceEngine {
                     System.arraycopy(encodedFrame, 0, packetData, HEADER_SIZE, ENCODED_FRAME_SIZE);
                     CryptoUtil.encryptAudioBuffer(packetData, HEADER_SIZE, ENCODED_FRAME_SIZE);
 
-                    // 3. Direct UDP transmission (P2P Wi-Fi / Open NAT)
+                    // 3. Direct UDP transmission (P2P Wi-Fi / Open NAT) - immediate low latency (40ms)
                     if (sharedUdpSocket != null && !sharedUdpSocket.isClosed()) {
                         if (targetAddress != null) {
                             try {
@@ -421,11 +465,21 @@ public class VoiceEngine {
                         }
                     }
 
-                    // 4. Real-time Cloud Audio Relay (Guaranteed QoS delivery over 4G/5G CGNAT & Cross-Network)
+                    // 4. Real-time Cloud Audio Relay: Batched 2-frame chunking (80ms @ 12.5 pkts/sec)
+                    // Reduces broker traffic frequency by 50% to prevent carrier/broker rate-limiting
                     if (remoteExt != null && !remoteExt.isEmpty()) {
-                        if (!relaySendQueue.offer(packetData)) {
-                            relaySendQueue.poll();
-                            relaySendQueue.offer(packetData);
+                        if (pendingRelayFrame == null) {
+                            pendingRelayFrame = packetData.clone();
+                        } else {
+                            byte[] batchedRelay = new byte[PACKET_SIZE * 2];
+                            System.arraycopy(pendingRelayFrame, 0, batchedRelay, 0, PACKET_SIZE);
+                            System.arraycopy(packetData, 0, batchedRelay, PACKET_SIZE, PACKET_SIZE);
+                            pendingRelayFrame = null;
+
+                            if (!relaySendQueue.offer(batchedRelay)) {
+                                relaySendQueue.poll();
+                                relaySendQueue.offer(batchedRelay);
+                            }
                         }
                     }
                 }
@@ -465,6 +519,7 @@ public class VoiceEngine {
                 int len = packet.getLength();
 
                 if (len >= HEADER_SIZE + ENCODED_FRAME_SIZE && inBuffer[0] == 0x57) {
+                    // Lock onto incoming UDP address/port (P2P NAT Hole Punch Succeeded!)
                     targetAddress = packet.getAddress();
                     targetPort = packet.getPort();
                     hasLockedTarget = true;
@@ -476,8 +531,22 @@ public class VoiceEngine {
         }
     }
 
+    /**
+     * Handles incoming cloud relay audio. Supports both single frames and batched multi-frames.
+     */
     private void onRelayAudioReceived(byte[] audioData) {
-        if (audioData != null && isCalling) {
+        if (audioData == null || !isCalling) return;
+
+        // If batched (multiple 648B frames in one MQTT payload), unpack each frame
+        if (audioData.length >= PACKET_SIZE * 2) {
+            int offset = 0;
+            while (offset + PACKET_SIZE <= audioData.length) {
+                byte[] singleFrame = new byte[PACKET_SIZE];
+                System.arraycopy(audioData, offset, singleFrame, 0, PACKET_SIZE);
+                enqueueAudioPacket(singleFrame, PACKET_SIZE);
+                offset += PACKET_SIZE;
+            }
+        } else if (audioData.length >= PACKET_SIZE) {
             enqueueAudioPacket(audioData, audioData.length);
         }
     }

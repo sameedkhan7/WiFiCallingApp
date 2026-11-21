@@ -42,6 +42,9 @@ public class InCallActivity extends Activity implements CallSignaling.CallListen
     private boolean isMuted = false;
     private boolean isSpeakerOn = false;
     private boolean isCallActive = false;
+    private volatile boolean isRingingReceived = false;
+    private Runnable retryInviteRunnable;
+    private Runnable timeoutRunnable;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -78,6 +81,29 @@ public class InCallActivity extends Activity implements CallSignaling.CallListen
             tvStatus.setText("Calling...");
             chronometer.setVisibility(View.GONE);
             startRingbackTone();
+
+            // Retry INVITE if no ACK received within 2.5s
+            retryInviteRunnable = () -> {
+                if (!isCallActive && !isRingingReceived && signaling != null) {
+                    Log.i(TAG, "Watchdog: Retrying INVITE for " + remoteExt);
+                    signaling.sendCommand(remoteExt, remoteIp, "INVITE");
+                }
+            };
+            mainHandler.postDelayed(retryInviteRunnable, 2500);
+
+            // Timeout after 20s if remote device never answers
+            timeoutRunnable = () -> {
+                if (!isCallActive) {
+                    stopRingbackTone();
+                    tvStatus.setText(isRingingReceived ? "No Answer" : "User Unavailable");
+                    try {
+                        ToneGenerator beep = new ToneGenerator(AudioManager.STREAM_VOICE_CALL, 90);
+                        beep.startTone(ToneGenerator.TONE_SUP_BUSY, 1500);
+                    } catch (Throwable ignored) {}
+                    mainHandler.postDelayed(() -> endCall(true), 2000);
+                }
+            };
+            mainHandler.postDelayed(timeoutRunnable, 20000);
         } else {
             startActiveCall();
         }
@@ -119,6 +145,9 @@ public class InCallActivity extends Activity implements CallSignaling.CallListen
     private synchronized void startActiveCall() {
         if (isCallActive) return;
         isCallActive = true;
+
+        if (retryInviteRunnable != null) mainHandler.removeCallbacks(retryInviteRunnable);
+        if (timeoutRunnable != null) mainHandler.removeCallbacks(timeoutRunnable);
 
         stopRingbackTone();
 
@@ -171,6 +200,10 @@ public class InCallActivity extends Activity implements CallSignaling.CallListen
 
     @Override
     public void onCallRinging(String senderIp) {
+        isRingingReceived = true;
+        if (retryInviteRunnable != null) {
+            mainHandler.removeCallbacks(retryInviteRunnable);
+        }
         mainHandler.post(() -> tvStatus.setText("Ringing..."));
     }
 
@@ -202,6 +235,8 @@ public class InCallActivity extends Activity implements CallSignaling.CallListen
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (retryInviteRunnable != null) mainHandler.removeCallbacks(retryInviteRunnable);
+        if (timeoutRunnable != null) mainHandler.removeCallbacks(timeoutRunnable);
         stopRingbackTone();
         if (CallBackgroundService.getInstance() != null) {
             CallBackgroundService.getInstance().releaseActiveCallWifiLock();
