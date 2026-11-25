@@ -26,15 +26,14 @@ import java.net.Socket;
 import java.net.URL;
 import java.net.URLConnection;
 import java.security.cert.CertificateException;
-import java.security.cert.X509Certificate;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509TrustManager;
 
 /**
  * Universal In-App Auto Updater:
@@ -49,20 +48,41 @@ public class UpdateManager {
     public static final String UPDATE_JSON_URL = "https://raw.githubusercontent.com/sameedkhan7/WiFiCallingApp/main/version.json";
     public static final String GITHUB_RELEASE_URL = "https://github.com/sameedkhan7/WiFiCallingApp/releases/latest";
 
+    private static final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
+    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static final AtomicBoolean isChecking = new AtomicBoolean(false);
+    private static final AtomicBoolean isDownloading = new AtomicBoolean(false);
+    private static volatile boolean isPromptShowing = false;
+
     public static void checkUpdate(Context context, boolean showUpToDatePrompt) {
-        Executors.newSingleThreadExecutor().execute(() -> {
+        if (context == null) return;
+        if (isDownloading.get()) {
+            if (showUpToDatePrompt) {
+                mainHandler.post(() -> Toast.makeText(context, "Update download already in progress...", Toast.LENGTH_SHORT).show());
+            }
+            return;
+        }
+        if (!isChecking.compareAndSet(false, true)) {
+            return;
+        }
+
+        updateExecutor.execute(() -> {
+            HttpURLConnection conn = null;
             try {
-                URL url = new URL(UPDATE_JSON_URL);
-                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                String cacheBustUrl = UPDATE_JSON_URL + "?t=" + System.currentTimeMillis();
+                URL url = new URL(cacheBustUrl);
+                conn = (HttpURLConnection) url.openConnection();
                 configureTls12ForLegacyAndroid(conn);
-                conn.setConnectTimeout(10000);
-                conn.setReadTimeout(10000);
+                conn.setUseCaches(false);
+                conn.setRequestProperty("Cache-Control", "no-cache");
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(8000);
                 conn.setInstanceFollowRedirects(true);
                 conn.setRequestMethod("GET");
 
                 if (conn.getResponseCode() != 200) {
                     if (showUpToDatePrompt) {
-                        new Handler(Looper.getMainLooper()).post(() ->
+                        mainHandler.post(() ->
                                 Toast.makeText(context, "No update server reachable. You are on the latest version.", Toast.LENGTH_SHORT).show());
                     }
                     return;
@@ -96,7 +116,7 @@ public class UpdateManager {
                 PackageInfo pInfo = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
                 int currentVersionCode = pInfo.versionCode;
 
-                new Handler(Looper.getMainLooper()).post(() -> {
+                mainHandler.post(() -> {
                     if (remoteVersionCode > currentVersionCode) {
                         showUpdatePrompt(context, remoteVersionName, changelog, downloadUrl);
                     } else if (showUpToDatePrompt) {
@@ -107,31 +127,65 @@ public class UpdateManager {
             } catch (Exception e) {
                 Log.w(TAG, "Update check failed: " + e.getMessage());
                 if (showUpToDatePrompt) {
-                    new Handler(Looper.getMainLooper()).post(() ->
+                    mainHandler.post(() ->
                             Toast.makeText(context, "You are on the latest version.", Toast.LENGTH_SHORT).show());
                 }
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
+                isChecking.set(false);
             }
         });
     }
 
     public static void showUpdatePrompt(Context context, String versionName, String changelog, String downloadUrl) {
-        AlertDialog.Builder builder = new AlertDialog.Builder(context);
-        builder.setTitle("⚡ Update Available (v" + versionName + ")");
+        if (!(context instanceof android.app.Activity)) {
+            return;
+        }
+        android.app.Activity activity = (android.app.Activity) context;
+        if (activity.isFinishing() || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && activity.isDestroyed())) {
+            return;
+        }
+        if (isPromptShowing || isDownloading.get()) {
+            return;
+        }
+        isPromptShowing = true;
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(activity);
+        builder.setTitle("Update Available (v" + versionName + ")");
         builder.setMessage("What's New:\n" + changelog + "\n\nInstall the latest version in 1-click?");
-        builder.setPositiveButton("UPDATE NOW", (dialog, which) -> downloadAndInstallApk(context, downloadUrl, versionName));
+        builder.setPositiveButton("UPDATE NOW", (dialog, which) -> {
+            isPromptShowing = false;
+            downloadAndInstallApk(activity, downloadUrl, versionName);
+        });
         builder.setNeutralButton("Open in Browser", (dialog, which) -> {
+            isPromptShowing = false;
             try {
                 Intent browserIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl));
                 browserIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                context.startActivity(browserIntent);
+                activity.startActivity(browserIntent);
             } catch (Exception ignored) {}
         });
-        builder.setNegativeButton("Later", (dialog, which) -> dialog.dismiss());
+        builder.setNegativeButton("Later", (dialog, which) -> {
+            isPromptShowing = false;
+            dialog.dismiss();
+        });
+        builder.setOnCancelListener(d -> isPromptShowing = false);
+        builder.setOnDismissListener(d -> isPromptShowing = false);
         builder.setCancelable(true);
-        builder.show();
+        try {
+            builder.show();
+        } catch (Throwable t) {
+            isPromptShowing = false;
+        }
     }
 
     private static void downloadAndInstallApk(Context context, String downloadUrl, String versionName) {
+        if (!isDownloading.compareAndSet(false, true)) {
+            return;
+        }
+
         ProgressDialog progress = new ProgressDialog(context);
         progress.setTitle("Downloading Update");
         progress.setMessage("Downloading v" + versionName + " update...");
@@ -139,13 +193,21 @@ public class UpdateManager {
         progress.setIndeterminate(false);
         progress.setMax(100);
         progress.setCancelable(false);
-        progress.show();
+        try {
+            progress.show();
+        } catch (Throwable t) {
+            isDownloading.set(false);
+            return;
+        }
 
-        Executors.newSingleThreadExecutor().execute(() -> {
+        updateExecutor.execute(() -> {
+            HttpURLConnection conn = null;
             try {
-                URL url = new URL(downloadUrl);
-                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                String cacheBustApk = downloadUrl + (downloadUrl.contains("?") ? "&" : "?") + "t=" + System.currentTimeMillis();
+                URL url = new URL(cacheBustApk);
+                conn = (HttpURLConnection) url.openConnection();
                 configureTls12ForLegacyAndroid(conn);
+                conn.setUseCaches(false);
                 conn.setConnectTimeout(12000);
                 conn.setReadTimeout(20000);
                 conn.setInstanceFollowRedirects(true);
@@ -162,14 +224,21 @@ public class UpdateManager {
                 }
 
                 FileOutputStream output = new FileOutputStream(updateFile);
-                byte[] data = new byte[4096];
+                byte[] data = new byte[8192];
                 long total = 0;
                 int count;
+                int lastPercent = -1;
                 while ((count = input.read(data)) != -1) {
                     total += count;
                     if (fileLength > 0) {
                         int percent = (int) (total * 100 / fileLength);
-                        new Handler(Looper.getMainLooper()).post(() -> progress.setProgress(percent));
+                        if (percent != lastPercent) {
+                            lastPercent = percent;
+                            final int p = percent;
+                            mainHandler.post(() -> {
+                                try { progress.setProgress(p); } catch (Throwable ignored) {}
+                            });
+                        }
                     }
                     output.write(data, 0, count);
                 }
@@ -178,19 +247,21 @@ public class UpdateManager {
                 output.close();
                 input.close();
 
-                new Handler(Looper.getMainLooper()).post(() -> {
+                mainHandler.post(() -> {
                     try {
                         progress.dismiss();
                     } catch (Throwable ignored) {}
+                    isDownloading.set(false);
                     installApk(context, updateFile, downloadUrl);
                 });
 
             } catch (Exception e) {
                 Log.e(TAG, "Download APK failed", e);
-                new Handler(Looper.getMainLooper()).post(() -> {
+                mainHandler.post(() -> {
                     try {
                         progress.dismiss();
                     } catch (Throwable ignored) {}
+                    isDownloading.set(false);
                     Toast.makeText(context, "In-app download failed. Opening browser download...", Toast.LENGTH_SHORT).show();
                     try {
                         Intent browserIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl));
@@ -198,6 +269,10 @@ public class UpdateManager {
                         context.startActivity(browserIntent);
                     } catch (Throwable ignored) {}
                 });
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
             }
         });
     }
@@ -257,16 +332,9 @@ public class UpdateManager {
     private static void configureTls12ForLegacyAndroid(URLConnection conn) {
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.LOLLIPOP_MR1 && conn instanceof HttpsURLConnection) {
             try {
-                // Trust managers for legacy Android 5.0 (Vivo Y51L) to reach GitHub raw servers
-                TrustManager[] legacyTrustManagers = new TrustManager[]{
-                    new X509TrustManager() {
-                        public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
-                        public void checkClientTrusted(X509Certificate[] certs, String authType) {}
-                        public void checkServerTrusted(X509Certificate[] certs, String authType) {}
-                    }
-                };
+                // Enable TLS 1.2 on Android 5.0 (Vivo Y51L) using standard system certificate validation
                 SSLContext sc = SSLContext.getInstance("TLSv1.2");
-                sc.init(null, legacyTrustManagers, new java.security.SecureRandom());
+                sc.init(null, null, new java.security.SecureRandom());
                 HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
                 httpsConn.setSSLSocketFactory(new Tls12SocketFactory(sc.getSocketFactory()));
             } catch (Throwable t) {

@@ -347,7 +347,7 @@ public class CallSignaling {
             sslOptions.setSocketFactory(SSLSocketFactory.getDefault());
             sslOptions.setAutomaticReconnect(true);
             sslOptions.setCleanSession(true);
-            sslOptions.setConnectionTimeout(6);
+            sslOptions.setConnectionTimeout(4);
             sslOptions.setKeepAliveInterval(15);
 
             try {
@@ -380,7 +380,7 @@ public class CallSignaling {
             options.setServerURIs(TCP_BROKERS);
             options.setAutomaticReconnect(true);
             options.setCleanSession(true);
-            options.setConnectionTimeout(6);
+            options.setConnectionTimeout(4);
             options.setKeepAliveInterval(15);
 
             try {
@@ -438,21 +438,31 @@ public class CallSignaling {
         void onRelayAudioReceived(byte[] audioData);
     }
 
+    public interface AudioEndpointListener {
+        void onRemoteAudioEndpointUpdated(String senderExt, String publicEndpoint);
+    }
+
     private static volatile AudioRelayListener activeAudioRelayListener;
+    private static volatile AudioEndpointListener activeAudioEndpointListener;
 
     public static void setAudioRelayListener(AudioRelayListener listener) {
         activeAudioRelayListener = listener;
     }
 
+    public static void setAudioEndpointListener(AudioEndpointListener listener) {
+        activeAudioEndpointListener = listener;
+    }
+
     public static void sendRelayAudio(String targetExt, byte[] data) {
-        if (targetExt == null || targetExt.isEmpty() || mqttClient == null || !mqttClient.isConnected()) return;
+        MqttClient client = mqttClient;
+        if (targetExt == null || targetExt.isEmpty() || client == null || !client.isConnected()) return;
         try {
             MqttMessage msg = new MqttMessage(data);
             msg.setQos(0); // Zero-latency QoS 0 for live streaming
-            mqttClient.publish(AUDIO_RELAY_PREFIX + targetExt, msg);
+            client.publish(AUDIO_RELAY_PREFIX + targetExt, msg);
             String alias = resolveExtAlias(targetExt);
             if (alias != null && !alias.equals(targetExt)) {
-                mqttClient.publish(AUDIO_RELAY_PREFIX + alias, msg);
+                client.publish(AUDIO_RELAY_PREFIX + alias, msg);
             }
         } catch (Exception ignored) {}
     }
@@ -572,10 +582,32 @@ public class CallSignaling {
 
                 if (!senderExt.isEmpty() && !senderPublicEp.isEmpty()) {
                     peerPublicEndpoints.put(senderExt, senderPublicEp);
+                    String peerAlias = resolveExtAlias(senderExt);
+                    if (peerAlias != null) {
+                        peerPublicEndpoints.put(peerAlias, senderPublicEp);
+                    }
                 }
                 if (!senderExt.isEmpty() && !senderIp.isEmpty() && !senderIp.equals("remote") && !senderIp.equals("127.0.0.1")) {
                     onlineDevices.put(senderName, senderIp);
-                    peerStatuses.put(senderExt, new PeerStatus(senderName, senderExt, senderIp, senderPublicEp, "Wi-Fi"));
+                    PeerStatus existing = peerStatuses.get(senderExt);
+                    String keptNetType = existing != null ? existing.networkType : "Online";
+                    String keptEp = !senderPublicEp.isEmpty() ? senderPublicEp : (existing != null ? existing.publicEndpoint : "");
+                    PeerStatus updated = new PeerStatus(senderName, senderExt, senderIp, keptEp, keptNetType);
+                    peerStatuses.put(senderExt, updated);
+                    String peerAlias = resolveExtAlias(senderExt);
+                    if (peerAlias != null) {
+                        peerStatuses.put(peerAlias, updated);
+                    }
+                }
+
+                if ("STUN_EP".equals(command)) {
+                    if (!senderExt.isEmpty() && !senderPublicEp.isEmpty()) {
+                        AudioEndpointListener epListener = activeAudioEndpointListener;
+                        if (epListener != null) {
+                            epListener.onRemoteAudioEndpointUpdated(senderExt, senderPublicEp);
+                        }
+                    }
+                    return;
                 }
 
                 Log.i(TAG, "MQTT Signaling received: [" + command + "] from " + senderName + " (Ext: " + senderExt + ")");
@@ -584,21 +616,7 @@ public class CallSignaling {
                 }
                 dispatchSignalingCommand(command, senderName, senderIp, senderExt);
             } else if (topic.equals("wificall_sk_v6/update_broadcast")) {
-                try {
-                    JSONObject json = new JSONObject(rawPayload);
-                    int remoteVersion = json.optInt("versionCode", 0);
-                    String versionName = json.optString("versionName", "");
-                    String changelog = json.optString("changelog", "");
-                    String downloadUrl = json.optString("downloadUrl", "https://raw.githubusercontent.com/sameedkhan7/WiFiCallingApp/main/WiFiPhone.apk");
-                    if (context != null) {
-                        int myVersion = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionCode;
-                        if (remoteVersion > myVersion) {
-                            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
-                                com.secure.wificalling.updater.UpdateManager.showUpdatePrompt(context, versionName, changelog, downloadUrl);
-                            });
-                        }
-                    }
-                } catch (Throwable ignored) {}
+                // Update checks are safely handled in MainActivity with an Activity context
             }
         } catch (Exception e) {
             Log.e(TAG, "handleMqttMessage error", e);
@@ -763,36 +781,25 @@ public class CallSignaling {
         }
     }
 
+    public void sendStunEndpoint(String targetExt, String targetIp, String livePublicEp) {
+        if (livePublicEp == null || livePublicEp.isEmpty()) return;
+        myPublicEndpoint = livePublicEp;
+        sendCommand(targetExt, targetIp, "STUN_EP");
+    }
+
     public void sendCommand(String targetExt, String targetIp, String command) {
         threadPool.execute(() -> {
-            ensureMqttConnected();
             String myIp = getLocalIpAddress();
             String mySenderName = com.secure.wificalling.ui.MainActivity.getMyProfileName(context);
             String payload = command + "|" + mySenderName + "|" + myExtId + "|" + myIp + "|" + myPublicEndpoint + "|" + targetExt;
             String encrypted = CryptoUtil.encrypt(payload);
 
-            // 1. Primary: Internet MQTT (Guaranteed QoS 1 delivery across Wi-Fi & 4G/5G)
-            if (targetExt != null && !targetExt.isEmpty() && mqttClient != null && mqttClient.isConnected()) {
-                try {
-                    MqttMessage msg = new MqttMessage(encrypted.getBytes(StandardCharsets.UTF_8));
-                    msg.setQos(1);
-                    mqttClient.publish(TOPIC_PREFIX + targetExt, msg);
-                    String alias = resolveExtAlias(targetExt);
-                    if (alias != null && !alias.equals(targetExt)) {
-                        mqttClient.publish(TOPIC_PREFIX + alias, msg);
-                    }
-                    Log.i(TAG, "Sent [" + command + "] via MQTT to " + targetExt);
-                } catch (Exception e) {
-                    Log.w(TAG, "MQTT send failed: " + e.getMessage());
-                }
-            }
-
-            // 2. Direct TCP Socket (Instant LAN delivery if IP is known local IP)
+            // 1. Direct TCP Socket FIRST (Instant <10ms LAN delivery without waiting for MQTT lock)
             if (targetIp != null && !targetIp.isEmpty() && !targetIp.equals("remote") && !targetIp.equals("127.0.0.1") &&
                (targetIp.startsWith("192.168.") || targetIp.startsWith("10.") || targetIp.startsWith("172."))) {
                 try {
                     Socket socket = new Socket();
-                    socket.connect(new InetSocketAddress(targetIp, SIGNALING_PORT), 1500);
+                    socket.connect(new InetSocketAddress(targetIp, SIGNALING_PORT), 1200);
                     PrintWriter out = new PrintWriter(socket.getOutputStream(), true);
                     out.println(encrypted);
                     out.flush();
@@ -801,29 +808,47 @@ public class CallSignaling {
                 } catch (Exception ignored) {}
             }
 
-            // 3. Redundant Local UDP Broadcast (Ensures LAN calls ring even if IP was unknown or MQTT blocked)
-            try {
-                DatagramSocket dSock = new DatagramSocket();
-                dSock.setBroadcast(true);
-                byte[] data = encrypted.getBytes(StandardCharsets.UTF_8);
+            // 2. Redundant Local UDP Broadcast (Ensures LAN calls ring even if IP was unknown or MQTT blocked)
+            if (isWifiConnected()) {
+                try {
+                    DatagramSocket dSock = new DatagramSocket();
+                    dSock.setBroadcast(true);
+                    byte[] data = encrypted.getBytes(StandardCharsets.UTF_8);
 
-                // Broadcast to global subnet
-                dSock.send(new DatagramPacket(data, data.length, InetAddress.getByName("255.255.255.255"), DISCOVERY_PORT));
+                    dSock.send(new DatagramPacket(data, data.length, InetAddress.getByName("255.255.255.255"), DISCOVERY_PORT));
 
-                // Also send to local Wi-Fi subnet broadcast
-                if (context != null) {
-                    WifiManager wifi = (WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-                    if (wifi != null && wifi.getDhcpInfo() != null && wifi.getDhcpInfo().ipAddress != 0) {
-                        DhcpInfo dhcp = wifi.getDhcpInfo();
-                        int broadcast = (dhcp.ipAddress & dhcp.netmask) | ~dhcp.netmask;
-                        byte[] quads = new byte[4];
-                        for (int k = 0; k < 4; k++) quads[k] = (byte) ((broadcast >> k * 8) & 0xFF);
-                        InetAddress broadcastAddress = InetAddress.getByAddress(quads);
-                        dSock.send(new DatagramPacket(data, data.length, broadcastAddress, DISCOVERY_PORT));
+                    if (context != null) {
+                        WifiManager wifi = (WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                        if (wifi != null && wifi.getDhcpInfo() != null && wifi.getDhcpInfo().ipAddress != 0) {
+                            DhcpInfo dhcp = wifi.getDhcpInfo();
+                            int broadcast = (dhcp.ipAddress & dhcp.netmask) | ~dhcp.netmask;
+                            byte[] quads = new byte[4];
+                            for (int k = 0; k < 4; k++) quads[k] = (byte) ((broadcast >> k * 8) & 0xFF);
+                            InetAddress broadcastAddress = InetAddress.getByAddress(quads);
+                            dSock.send(new DatagramPacket(data, data.length, broadcastAddress, DISCOVERY_PORT));
+                        }
                     }
+                    dSock.close();
+                } catch (Exception ignored) {}
+            }
+
+            // 3. Internet MQTT (Guaranteed QoS 1 delivery across Wi-Fi & 4G/5G)
+            ensureMqttConnected();
+            MqttClient client = mqttClient;
+            if (targetExt != null && !targetExt.isEmpty() && client != null && client.isConnected()) {
+                try {
+                    MqttMessage msg = new MqttMessage(encrypted.getBytes(StandardCharsets.UTF_8));
+                    msg.setQos(1);
+                    client.publish(TOPIC_PREFIX + targetExt, msg);
+                    String alias = resolveExtAlias(targetExt);
+                    if (alias != null && !alias.equals(targetExt)) {
+                        client.publish(TOPIC_PREFIX + alias, msg);
+                    }
+                    Log.i(TAG, "Sent [" + command + "] via MQTT to " + targetExt);
+                } catch (Exception e) {
+                    Log.w(TAG, "MQTT send failed: " + e.getMessage());
                 }
-                dSock.close();
-            } catch (Exception ignored) {}
+            }
         });
     }
 

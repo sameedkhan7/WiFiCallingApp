@@ -209,8 +209,10 @@ public class InCallActivity extends Activity implements CallSignaling.CallListen
 
     @Override
     public void onCallAccepted(String senderIp) {
-        if (senderIp != null && !senderIp.isEmpty() && !senderIp.equals("remote")) {
-            remoteIp = senderIp;
+        if (senderIp != null && !senderIp.isEmpty() && !senderIp.equals("remote") && !senderIp.equals("127.0.0.1")) {
+            if (remoteIp == null || remoteIp.equals("remote") || senderIp.startsWith("192.168.")) {
+                remoteIp = senderIp;
+            }
         }
         startActiveCall();
     }

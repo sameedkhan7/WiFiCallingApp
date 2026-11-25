@@ -80,6 +80,7 @@ public class VoiceEngine {
     private volatile InetAddress wanTargetAddress;
     private volatile int wanTargetPort = CallSignaling.AUDIO_PORT;
     private volatile boolean hasLockedTarget = false;
+    private volatile long lastUdpAudioReceivedTime = 0;
 
     // Monotonic sequence numbering & frame de-duplication
     private int sendSeqNum = 0;
@@ -188,16 +189,48 @@ public class VoiceEngine {
             }
         } catch (Exception ignored) {}
 
-        // Register for incoming cloud relay audio frames
+        // Register for incoming cloud relay audio frames & live STUN endpoint updates
         CallSignaling.setAudioRelayListener(this::onRelayAudioReceived);
+        CallSignaling.setAudioEndpointListener((senderExt, publicEndpoint) -> {
+            if (publicEndpoint != null && publicEndpoint.contains(":")) {
+                try {
+                    String[] parts = publicEndpoint.split(":");
+                    wanTargetAddress = InetAddress.getByName(parts[0]);
+                    wanTargetPort = Integer.parseInt(parts[1]);
+                    if (targetAddress == null) {
+                        targetAddress = wanTargetAddress;
+                        targetPort = wanTargetPort;
+                    }
+                    Log.i(TAG, "Updated live remote WAN endpoint: " + publicEndpoint);
+                } catch (Exception ignored) {}
+            }
+        });
 
-        // Start dedicated worker threads
+        // Discover live NAT port on sharedUdpSocket BEFORE starting udpReceiverWorker (avoids socket.receive race)
+        new Thread(() -> {
+            try {
+                if (sharedUdpSocket != null && !sharedUdpSocket.isClosed() && isCalling) {
+                    StunUtil.StunResult stunRes = StunUtil.getPublicAddress(sharedUdpSocket);
+                    if (stunRes != null && isCalling) {
+                        String liveEp = stunRes.publicIp + ":" + stunRes.publicPort;
+                        Log.i(TAG, "Live Audio Socket STUN Endpoint: " + liveEp);
+                        CallSignaling sig = new CallSignaling(context, null);
+                        sig.sendStunEndpoint(remoteExt, remoteIp, liveEp);
+                    }
+                }
+            } catch (Exception ignored) {}
+
+            if (!isCalling) return;
+            // Start UDP receive & NAT punch AFTER STUN discovery finishes on sharedUdpSocket
+            udpReceiveThread = new Thread(this::udpReceiverWorker, "UdpReceiveThread");
+            udpReceiveThread.start();
+            natPunchThread = new Thread(this::continuousNatHolePunch, "NatHolePunchThread");
+            natPunchThread.start();
+        }, "StunInitThread").start();
+
+        // Start dedicated audio worker threads immediately (relay carries audio while STUN initializes)
         startRelaySendWorker();
-        natPunchThread = new Thread(this::continuousNatHolePunch, "NatHolePunchThread");
-        natPunchThread.start();
         new Thread(this::recordAndSend, "AudioRecordThread").start();
-        udpReceiveThread = new Thread(this::udpReceiverWorker, "UdpReceiveThread");
-        udpReceiveThread.start();
         playoutThread = new Thread(this::playoutWorker, "PlayoutThread");
         playoutThread.start();
     }
@@ -224,6 +257,7 @@ public class VoiceEngine {
     public void stopCall() {
         isCalling = false;
         CallSignaling.setAudioRelayListener(null);
+        CallSignaling.setAudioEndpointListener(null);
 
         if (sharedUdpSocket != null) {
             try {
@@ -313,7 +347,6 @@ public class VoiceEngine {
     private void continuousNatHolePunch() {
         if (sharedUdpSocket == null) return;
         try {
-            StunUtil.getPublicAddress(sharedUdpSocket);
             byte[] punchBytes = new byte[16];
             java.util.Arrays.fill(punchBytes, (byte) 0xAA);
 
@@ -421,7 +454,10 @@ public class VoiceEngine {
                 while (read < PCM_FRAME_SIZE && isCalling) {
                     int r = audioRecord.read(rawPcmFrame, read, PCM_FRAME_SIZE - read);
                     if (r > 0) read += r;
-                    else break;
+                    else {
+                        try { Thread.sleep(10); } catch (InterruptedException ignored) {}
+                        break;
+                    }
                 }
 
                 if (read == PCM_FRAME_SIZE && isCalling) {
@@ -465,9 +501,10 @@ public class VoiceEngine {
                         }
                     }
 
-                    // 4. Real-time Cloud Audio Relay: Batched 2-frame chunking (80ms @ 12.5 pkts/sec)
-                    // Reduces broker traffic frequency by 50% to prevent carrier/broker rate-limiting
-                    if (remoteExt != null && !remoteExt.isEmpty()) {
+                    // 4. Real-time Cloud Audio Relay (Smart Fallback):
+                    // Skip redundant MQTT relay when direct P2P UDP is actively flowing (<2.5s) to prevent broker flooding
+                    boolean udpHealthy = hasLockedTarget && (System.currentTimeMillis() - lastUdpAudioReceivedTime < 2500);
+                    if (!udpHealthy && remoteExt != null && !remoteExt.isEmpty()) {
                         if (pendingRelayFrame == null) {
                             pendingRelayFrame = packetData.clone();
                         } else {
@@ -481,6 +518,8 @@ public class VoiceEngine {
                                 relaySendQueue.offer(batchedRelay);
                             }
                         }
+                    } else {
+                        pendingRelayFrame = null;
                     }
                 }
             }
@@ -523,6 +562,7 @@ public class VoiceEngine {
                     targetAddress = packet.getAddress();
                     targetPort = packet.getPort();
                     hasLockedTarget = true;
+                    lastUdpAudioReceivedTime = System.currentTimeMillis();
                     enqueueAudioPacket(inBuffer, len);
                 }
             } catch (Exception e) {
