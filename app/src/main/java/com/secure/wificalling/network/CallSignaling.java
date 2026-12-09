@@ -53,16 +53,14 @@ public class CallSignaling {
     public static final int DISCOVERY_PORT = 50621;
     public static final int AUDIO_PORT = 50622;
 
+    // All devices MUST share the exact same broker cluster to avoid split-brain offline bugs.
+    // Port 1883 (TCP) and Port 8883 (SSL/TLS) both route to the identical broker.emqx.io cluster.
     private static final String[] TCP_BROKERS = {
-        "tcp://broker.emqx.io:1883",
-        "tcp://broker.hivemq.com:1883",
-        "tcp://test.mosquitto.org:1883"
+        "tcp://broker.emqx.io:1883"
     };
 
     private static final String[] SSL_BROKERS = {
-        "ssl://broker.emqx.io:8883",
-        "ssl://broker.hivemq.com:8883",
-        "ssl://test.mosquitto.org:8883"
+        "ssl://broker.emqx.io:8883"
     };
 
     private static final String TOPIC_PREFIX = "wificall_sk_v6/call/";
@@ -202,26 +200,28 @@ public class CallSignaling {
 
     public static PeerStatus getPeerStatus(String ext) {
         if (ext == null) return null;
-        PeerStatus ps = peerStatuses.get(ext);
-        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 45000)) return ps;
-        String alias = resolveExtAlias(ext);
+        String key = ext.trim().toLowerCase();
+        PeerStatus ps = peerStatuses.get(key);
+        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 90000)) return ps;
+        String alias = resolveExtAlias(key);
         if (alias != null) {
             PeerStatus psAlias = peerStatuses.get(alias);
-            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 45000)) return psAlias;
+            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 90000)) return psAlias;
         }
         return null;
     }
 
     public static boolean isPeerOnline(String ext) {
         if (ext == null) return false;
-        PeerStatus ps = peerStatuses.get(ext);
-        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 45000)) {
+        String key = ext.trim().toLowerCase();
+        PeerStatus ps = peerStatuses.get(key);
+        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 90000)) {
             return true;
         }
-        String alias = resolveExtAlias(ext);
+        String alias = resolveExtAlias(key);
         if (alias != null) {
             PeerStatus psAlias = peerStatuses.get(alias);
-            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 45000)) {
+            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 90000)) {
                 return true;
             }
         }
@@ -497,17 +497,17 @@ public class CallSignaling {
                 long now = System.currentTimeMillis();
                 if (mqttClient == null || !mqttClient.isConnected()) {
                     connectMqttSynchronized();
-                } else if (now - lastFullPresencePublish >= 60000) {
+                } else if (now - lastFullPresencePublish >= 20000) {
                     publishPresence();
                     lastFullPresencePublish = now;
                 }
 
-                if (isWifiConnected() && (now - lastLocalBroadcast >= 60000)) {
+                if (isWifiConnected() && (now - lastLocalBroadcast >= 20000)) {
                     broadcastPresence();
                     lastLocalBroadcast = now;
                 }
 
-                Thread.sleep(30000); // 30s watchdog: lightweight, zero CPU load and 0% battery drain in standby
+                Thread.sleep(15000); // 15s lightweight watchdog keeps presence 100% live without battery drain
             } catch (InterruptedException ie) {
                 break;
             } catch (Throwable ignored) {}

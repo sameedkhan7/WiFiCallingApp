@@ -613,7 +613,7 @@ public class MainActivity extends Activity {
 
         builder.setPositiveButton("Save", (dialog, which) -> {
             String name = etName.getText().toString().trim();
-            String ext = etExt.getText().toString().trim();
+            String ext = etExt.getText().toString().trim().toLowerCase().replace("@", "");
             if (!name.isEmpty() && !ext.isEmpty()) {
                 boolean updated = false;
                 for (ContactItem c : contactList) {
