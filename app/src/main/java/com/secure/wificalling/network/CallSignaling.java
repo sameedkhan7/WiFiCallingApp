@@ -202,11 +202,11 @@ public class CallSignaling {
         if (ext == null) return null;
         String key = ext.trim().toLowerCase();
         PeerStatus ps = peerStatuses.get(key);
-        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 180000)) return ps;
+        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 65000)) return ps;
         String alias = resolveExtAlias(key);
         if (alias != null) {
             PeerStatus psAlias = peerStatuses.get(alias);
-            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 180000)) return psAlias;
+            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 65000)) return psAlias;
         }
         return null;
     }
@@ -215,13 +215,13 @@ public class CallSignaling {
         if (ext == null) return false;
         String key = ext.trim().toLowerCase();
         PeerStatus ps = peerStatuses.get(key);
-        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 180000)) {
+        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 65000)) {
             return true;
         }
         String alias = resolveExtAlias(key);
         if (alias != null) {
             PeerStatus psAlias = peerStatuses.get(alias);
-            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 180000)) {
+            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 65000)) {
                 return true;
             }
         }
@@ -534,7 +534,8 @@ public class CallSignaling {
                 long msgTime = json.optLong("time", 0);
                 long now = System.currentTimeMillis();
 
-                if ("offline".equalsIgnoreCase(json.optString("status"))) {
+                // Reject stale retained messages (>65s old) so dead devices NEVER show fake Online!
+                if ("offline".equalsIgnoreCase(json.optString("status")) || (msgTime > 0 && (now - msgTime > 65000))) {
                     peerStatuses.remove(ext);
                     String a = resolveExtAlias(ext);
                     if (a != null) peerStatuses.remove(a);
@@ -550,7 +551,7 @@ public class CallSignaling {
                 String netType = json.optString("netType", "Online");
 
                 PeerStatus newStatus = new PeerStatus(name, ext, localIp, publicEp, netType);
-                newStatus.lastSeen = System.currentTimeMillis();
+                newStatus.lastSeen = (msgTime > 0 && msgTime <= now) ? msgTime : now;
                 peerStatuses.put(ext, newStatus);
                 String peerAlias = resolveExtAlias(ext);
                 if (peerAlias != null) {
@@ -652,7 +653,10 @@ public class CallSignaling {
                 legacyMsg.setRetained(true);
                 mqttClient.publish(PRESENCE_PREFIX + legacy, legacyMsg);
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            Log.w(TAG, "publishPresence failed -> forcing MQTT reconnect: " + e.getMessage());
+            reconnect();
+        }
     }
 
     public void publishOfflinePresence() {
@@ -677,7 +681,10 @@ public class CallSignaling {
                 legacyMsg.setRetained(true);
                 mqttClient.publish(PRESENCE_PREFIX + legacy, legacyMsg);
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            Log.w(TAG, "publishPresence failed -> forcing MQTT reconnect: " + e.getMessage());
+            reconnect();
+        }
     }
 
     public void ensureConnectedAndPublishPresence() {

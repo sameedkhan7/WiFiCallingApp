@@ -91,6 +91,19 @@ public class InCallActivity extends Activity implements CallSignaling.CallListen
             };
             mainHandler.postDelayed(retryInviteRunnable, 2500);
 
+            // Fast unreachable check at 7s if receiver never sent RING_ACK
+            mainHandler.postDelayed(() -> {
+                if (!isCallActive && !isRingingReceived && !isFinishing()) {
+                    stopRingbackTone();
+                    tvStatus.setText("User Unreachable");
+                    try {
+                        ToneGenerator beep = new ToneGenerator(AudioManager.STREAM_VOICE_CALL, 90);
+                        beep.startTone(ToneGenerator.TONE_SUP_BUSY, 1200);
+                    } catch (Throwable ignored) {}
+                    mainHandler.postDelayed(() -> endCall(false), 1500);
+                }
+            }, 7000);
+
             // Timeout after 20s if remote device never answers
             timeoutRunnable = () -> {
                 if (!isCallActive) {

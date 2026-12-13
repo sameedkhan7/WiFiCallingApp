@@ -1,6 +1,6 @@
 {
-  "versionCode": 37,
-  "versionName": "1.3.7",
+  "versionCode": 38,
+  "versionName": "1.3.8",
   "downloadUrl": "https://raw.githubusercontent.com/sameedkhan7/WiFiCallingApp/main/WiFiPhone.apk",
-  "changelog": "1. Vivo Y51L In-App Update Fix: Embedded official Let's Encrypt ISRG Root X1 CA so Android 5.0 verifies GitHub HTTPS updates cleanly without SSL errors.\n2. Fixed OnePlus -> Vivo Call Drop: Fixed CallSignaling incoming topic & UDP alias filtering so calls to hardware ID or username alias always ring.\n3. Instant Call Cut / Reject Sync: Fixed InCallActivity onCallRejected cleanup and busy-tone feedback."
+  "changelog": "1. Fixed Fake-Online Bug: Presence now checks actual message timestamp (rejects stale >65s retained messages) so dead/closed phones never falsely show Online.\n2. Auto-Heal Dead MQTT Sockets: If presence publish fails on a half-open Wi-Fi/4G socket, MQTT immediately reconnects.\n3. Fast 7s Unreachable Feedback: Calling screen stops ringing and shows User Unreachable after 7s if receiver app is closed."
 }
