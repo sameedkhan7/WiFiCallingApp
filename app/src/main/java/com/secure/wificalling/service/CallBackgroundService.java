@@ -167,9 +167,10 @@ public class CallBackgroundService extends Service implements CallSignaling.Call
                 int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE : PendingIntent.FLAG_UPDATE_CURRENT;
                 keepAlivePendingIntent = PendingIntent.getService(this, 102, intent, flags);
 
-                long triggerAt = android.os.SystemClock.elapsedRealtime() + 75000;
+                long triggerAt = android.os.SystemClock.elapsedRealtime() + 45000;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    am.setExactAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, keepAlivePendingIntent);
+                    // Use setAndAllowWhileIdle so Android 14+ never throws SecurityException for exact alarms
+                    am.setAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, keepAlivePendingIntent);
                 } else {
                     am.setExact(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, keepAlivePendingIntent);
                 }

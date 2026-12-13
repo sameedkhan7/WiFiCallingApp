@@ -202,11 +202,11 @@ public class CallSignaling {
         if (ext == null) return null;
         String key = ext.trim().toLowerCase();
         PeerStatus ps = peerStatuses.get(key);
-        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 90000)) return ps;
+        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 180000)) return ps;
         String alias = resolveExtAlias(key);
         if (alias != null) {
             PeerStatus psAlias = peerStatuses.get(alias);
-            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 90000)) return psAlias;
+            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 180000)) return psAlias;
         }
         return null;
     }
@@ -215,13 +215,13 @@ public class CallSignaling {
         if (ext == null) return false;
         String key = ext.trim().toLowerCase();
         PeerStatus ps = peerStatuses.get(key);
-        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 90000)) {
+        if (ps != null && (System.currentTimeMillis() - ps.lastSeen <= 180000)) {
             return true;
         }
         String alias = resolveExtAlias(key);
         if (alias != null) {
             PeerStatus psAlias = peerStatuses.get(alias);
-            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 90000)) {
+            if (psAlias != null && (System.currentTimeMillis() - psAlias.lastSeen <= 180000)) {
                 return true;
             }
         }
@@ -348,7 +348,7 @@ public class CallSignaling {
             sslOptions.setAutomaticReconnect(true);
             sslOptions.setCleanSession(true);
             sslOptions.setConnectionTimeout(4);
-            sslOptions.setKeepAliveInterval(15);
+            sslOptions.setKeepAliveInterval(60);
 
             try {
                 JSONObject willObj = new JSONObject();
@@ -381,7 +381,7 @@ public class CallSignaling {
             options.setAutomaticReconnect(true);
             options.setCleanSession(true);
             options.setConnectionTimeout(4);
-            options.setKeepAliveInterval(15);
+            options.setKeepAliveInterval(60);
 
             try {
                 JSONObject willObj = new JSONObject();
@@ -408,8 +408,10 @@ public class CallSignaling {
             @Override
             public void connectComplete(boolean reconnect, String serverURI) {
                 Log.i(TAG, "MQTT connectComplete (reconnect=" + reconnect + ") to " + serverURI);
-                subscribeAllTopics();
-                publishPresence();
+                threadPool.execute(() -> {
+                    subscribeAllTopics();
+                    publishPresence();
+                });
             }
 
             @Override

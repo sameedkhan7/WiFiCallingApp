@@ -1,6 +1,6 @@
 {
-  "versionCode": 35,
-  "versionName": "1.3.5",
+  "versionCode": 36,
+  "versionName": "1.3.6",
   "downloadUrl": "https://raw.githubusercontent.com/sameedkhan7/WiFiCallingApp/main/WiFiPhone.apk",
-  "changelog": "1. Fixed All-Offline Bug (Split-Brain Fix): Unified all devices onto the same EMQX broker cluster (TCP 1883 + SSL 8883) so Vivo, OnePlus, and Samsung always see each other.\n2. Live Presence Heartbeat Sync: Changed heartbeat to 20s and expiry to 90s (fixed 45s premature offline bug).\n3. Android 14 Foreground Service Fix: Added MANAGE_OWN_CALLS, FOREGROUND_SERVICE_DATA_SYNC, and USE_FULL_SCREEN_INTENT so Samsung M35, S24 Ultra, and OnePlus never block background call service.\n4. Case-insensitive username lookup for contacts."
+  "changelog": "1. Fixed Android 14 Doze Keepalive Crash: Replaced setExactAndAllowWhileIdle with setAndAllowWhileIdle (45s) so Samsung M35 & OnePlus never get kicked offline when screen is locked.\n2. Fixed MQTT Keepalive & Callback Threading: Set 60s MQTT keepalive (90s grace period), 180s presence window, and offloaded Paho connectComplete subscriptions to background thread to prevent callback deadlock."
 }
