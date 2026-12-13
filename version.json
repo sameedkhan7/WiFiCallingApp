@@ -1,6 +1,6 @@
 {
-  "versionCode": 36,
-  "versionName": "1.3.6",
+  "versionCode": 37,
+  "versionName": "1.3.7",
   "downloadUrl": "https://raw.githubusercontent.com/sameedkhan7/WiFiCallingApp/main/WiFiPhone.apk",
-  "changelog": "1. Fixed Android 14 Doze Keepalive Crash: Replaced setExactAndAllowWhileIdle with setAndAllowWhileIdle (45s) so Samsung M35 & OnePlus never get kicked offline when screen is locked.\n2. Fixed MQTT Keepalive & Callback Threading: Set 60s MQTT keepalive (90s grace period), 180s presence window, and offloaded Paho connectComplete subscriptions to background thread to prevent callback deadlock."
+  "changelog": "1. Vivo Y51L In-App Update Fix: Embedded official Let's Encrypt ISRG Root X1 CA so Android 5.0 verifies GitHub HTTPS updates cleanly without SSL errors.\n2. Fixed OnePlus -> Vivo Call Drop: Fixed CallSignaling incoming topic & UDP alias filtering so calls to hardware ID or username alias always ring.\n3. Instant Call Cut / Reject Sync: Fixed InCallActivity onCallRejected cleanup and busy-tone feedback."
 }

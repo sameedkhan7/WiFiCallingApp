@@ -568,7 +568,7 @@ public class CallSignaling {
                 if (!localIp.isEmpty() && !localIp.equals("127.0.0.1")) {
                     onlineDevices.put(name, localIp);
                 }
-            } else if (topic.equals(TOPIC_PREFIX + myExtId)) {
+            } else if (topic.startsWith(TOPIC_PREFIX)) {
                 String decrypted = CryptoUtil.decrypt(rawPayload);
                 if (decrypted == null) {
                     Log.w(TAG, "Decryption returned null for MQTT message: " + rawPayload);
@@ -897,8 +897,12 @@ public class CallSignaling {
                     String senderPublicEp = parts.length > 4 ? parts[4] : "";
                     String targetExt = parts.length > 5 ? parts[5] : "";
 
-                    // Accept if targeted to me or broadcast
-                    if (targetExt.isEmpty() || targetExt.equals(myExtId)) {
+                    // Accept if targeted to me, my hardware ID, my alias, or broadcast
+                    String legacy = detectLegacyHardwareExt();
+                    String alias = resolveExtAlias(myExtId);
+                    if (targetExt.isEmpty() || targetExt.equalsIgnoreCase(myExtId) ||
+                        targetExt.equalsIgnoreCase(legacy) ||
+                        (alias != null && targetExt.equalsIgnoreCase(alias))) {
                         if (!senderExt.isEmpty() && !senderPublicEp.isEmpty()) {
                             peerPublicEndpoints.put(senderExt, senderPublicEp);
                         }

@@ -219,7 +219,17 @@ public class InCallActivity extends Activity implements CallSignaling.CallListen
 
     @Override
     public void onCallRejected(String senderIp) {
+        if (retryInviteRunnable != null) mainHandler.removeCallbacks(retryInviteRunnable);
+        if (timeoutRunnable != null) mainHandler.removeCallbacks(timeoutRunnable);
         stopRingbackTone();
+        if (voiceEngine != null) {
+            voiceEngine.stopCall();
+            voiceEngine = null;
+        }
+        try {
+            ToneGenerator beep = new ToneGenerator(AudioManager.STREAM_VOICE_CALL, 90);
+            beep.startTone(ToneGenerator.TONE_SUP_BUSY, 1000);
+        } catch (Throwable ignored) {}
         mainHandler.post(() -> {
             tvStatus.setText("Call Declined");
             mainHandler.postDelayed(this::finish, 1200);
